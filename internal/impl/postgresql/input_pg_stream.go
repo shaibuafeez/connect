@@ -134,7 +134,7 @@ This input encodes each row as JSON, so each column value becomes the closest JS
 | Base64-encoded string
 
 | ` + "`JSON`" + `, ` + "`JSONB`" + `
-| Structured value
+| The JSON value as PostgreSQL printed it, without insignificant whitespace, so numbers keep every digit
 
 | ` + "`NUMERIC`" + `, ` + "`DECIMAL`" + `
 | String, to preserve precision
@@ -166,7 +166,7 @@ This input adds the following metadata fields to each message:
 - ` + "`lsn`" + `: The log sequence number in PostgreSQL.
 - ` + "`schema`" + `: The table schema in benthos common schema format, compatible with processors like ` + "`parquet_encode`" + `.
 - ` + "`commit_ts_ms`" + `: The commit timestamp of the transaction as a Unix millisecond timestamp. Not set for snapshot reads.
-- ` + "`before`" + `: The pre-change state of the row for update and delete operations, in benthos common schema format. For updates, availability depends on the table's ` + "`REPLICA IDENTITY`" + ` setting - with the default identity only key columns are present, with ` + "`REPLICA IDENTITY FULL`" + ` all columns are present.
+- ` + "`before`" + `: The pre-change state of the row for update and delete operations, in benthos common schema format. For updates, availability depends on the table's ` + "`REPLICA IDENTITY`" + ` setting - with the default identity only key columns are present, with ` + "`REPLICA IDENTITY FULL`" + ` all columns are present. JSON and JSONB values in it are structured, with numbers that keep every digit.
 
 == Unserializable rows
 

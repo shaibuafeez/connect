@@ -39,7 +39,8 @@ rely on them.
 | TIMESTAMP | Timestamp | time.Time | time.Time |
 | TIMESTAMPTZ | Timestamp | time.Time | time.Time |
 | UUID | String | string | string |
-| JSON / JSONB | Any | (native) | (native) |
+| JSON / JSONB | Any | json.RawMessage | json.RawMessage |
+| JSON[] / JSONB[] | Any | []any of json.RawMessage | []any of json.RawMessage |
 | INTERVAL, ranges other than TSRANGE, multiranges (and the arrays of intervals and ranges) | Any | string | string |
 | BIT, VARBIT (and their arrays) | Any | string | string |
 
@@ -74,9 +75,17 @@ rely on them.
   covered. TSRANGE goes through `sanitizeTsrange` on both paths instead.
 - **BIT / VARBIT**: Both paths return the raw PostgreSQL text (`0101`)
   rather than pgx's pgtype.Bits struct.
-- **JSON / JSONB**: Both paths run `json.Unmarshal`, producing a tree of stdlib
-  types (`map[string]any`, `[]any`, `float64`, `string`, `bool`, `nil`). No raw
-  `sql.*` wrappers leak through.
+- **JSON / JSONB**: Both paths keep the text PostgreSQL sent, as a
+  `json.RawMessage`, and the message body carries that text with only
+  insignificant whitespace removed: numbers keep every digit, a json value keeps its key order and duplicate keys, and a number
+  beyond the float64 range, which jsonb accepts, no longer fails the decode.
+  Arrays of json and jsonb are `[]any` of `json.RawMessage` on both paths. The
+  `before` metadata decodes these values with `json.Number` numbers
+  (`StructuredJSON`), so mappings still read it as structured data.
+  A value nested deeper than the 10000 levels Go's json package handles,
+  which PostgreSQL accepts, makes the row unmarshalable: it is published with
+  its error set, as described under Unserializable rows, instead of stopping
+  the stream.
 - **FLOAT4**: The snapshot path scans via `sql.NullFloat64` and narrows to
   `float32`. The CDC path receives `float32` natively from pgx.
 
