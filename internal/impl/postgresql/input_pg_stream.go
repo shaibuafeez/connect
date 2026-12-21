@@ -953,7 +953,14 @@ func (p *pgStreamInput) processStream(pgStream *pglogicalstream.Stream, batcher 
 					batchMsg.MetaSetImmut("schema", service.ImmutableAny{V: msg.ColumnSchema})
 				}
 				if msg.BeforeData != nil {
-					batchMsg.MetaSetImmut("before", service.ImmutableAny{V: msg.BeforeData})
+					// json and jsonb values arrive as the text PostgreSQL
+					// sent. Mappings read this metadata as structured data,
+					// so decode them here, with numbers that keep every digit.
+					before, err := pglogicalstream.StructuredJSON(msg.BeforeData)
+					if err != nil {
+						p.logger.Warnf("Keeping json text in the before metadata of a row from table %s: %v", msg.Table, err)
+					}
+					batchMsg.MetaSetImmut("before", service.ImmutableAny{V: before})
 				}
 
 				if passesThrough {

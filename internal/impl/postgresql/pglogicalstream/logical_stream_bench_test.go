@@ -233,14 +233,52 @@ func acceptReplication(conn net.Conn) (*pgproto3.Backend, error) {
 //
 //	go test ./internal/impl/postgresql/pglogicalstream/ -run '^$' -bench BenchmarkStreamMessages -benchmem -benchtime 200000x -count 3
 func BenchmarkStreamMessages(b *testing.B) {
+	payload := strings.Repeat("x", 1100)
+	benchmarkStreamMessages(b,
+		[]string{"id", "amount", "created_at", "payload"},
+		[]uint32{20 /* int8 */, 1700 /* numeric */, 1184 /* timestamptz */, 25 /* text */},
+		func(row int) []string {
+			return []string{strconv.Itoa(row), "1234.56", "2026-09-10 12:00:00+00", payload}
+		})
+}
+
+// BenchmarkStreamMessagesJSONB is BenchmarkStreamMessages with the payload
+// column typed jsonb and holding a ~1.1 KB event document, as PostgreSQL
+// prints it, so it measures the cost of decoding json values on the reader.
+//
+//	go test ./internal/impl/postgresql/pglogicalstream/ -run '^$' -bench BenchmarkStreamMessagesJSONB -benchmem -benchtime 200000x -count 3
+func BenchmarkStreamMessagesJSONB(b *testing.B) {
+	payload := benchJSONBDocument()
+	benchmarkStreamMessages(b,
+		[]string{"id", "amount", "created_at", "payload"},
+		[]uint32{20 /* int8 */, 1700 /* numeric */, 1184 /* timestamptz */, 3802 /* jsonb */},
+		func(row int) []string {
+			return []string{strconv.Itoa(row), "1234.56", "2026-09-10 12:00:00+00", payload}
+		})
+}
+
+// benchJSONBDocument returns an order event of about 1.1 KB in the form
+// PostgreSQL prints a jsonb value: keys sorted by length, then bytewise.
+func benchJSONBDocument() string {
+	var sb strings.Builder
+	sb.WriteString(`{"ts": "2026-09-10T12:00:00.123456Z", "type": "order.updated", "user": {"id": 9007199254740993, "tier": "gold", "email": "a@example.com"}, "flags": {"gift": false, "express": true}, "items": [`)
+	for i := range 6 {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(`{"qty": 3, "sku": "SKU-000123", "meta": {"lot": 77, "warehouse": "LOS-1"}, "tags": ["sale", "winter", "bundle"], "discount": 0.15, "unit_price": 1999.99}`)
+	}
+	sb.WriteString(`], "notes": null, "total": 35999.82, "currency": "NGN", "event_id": 1876543210987654321}`)
+	return sb.String()
+}
+
+// benchmarkStreamMessages replays b.N inserted rows of the given columns
+// through Stream.streamMessages; see BenchmarkStreamMessages.
+func benchmarkStreamMessages(b *testing.B, cols []string, colOIDs []uint32, rowValues func(row int) []string) {
 	const (
 		relID      = uint32(16385)
 		rowsPerTxn = 100
-		payloadLen = 1100
 	)
-	cols := []string{"id", "amount", "created_at", "payload"}
-	colOIDs := []uint32{20 /* int8 */, 1700 /* numeric */, 1184 /* timestamptz */, 25 /* text */}
-	payload := strings.Repeat("x", payloadLen)
 
 	txns := (b.N + rowsPerTxn - 1) / rowsPerTxn
 	frames := make([][]byte, 0, 1+txns*(rowsPerTxn+2))
@@ -258,9 +296,7 @@ func BenchmarkStreamMessages(b *testing.B) {
 		frames = append(frames, next(encodeBegin(lsn, uint32(t+1))))
 		for range rowsPerTxn {
 			row++
-			wal := encodeInsert(relID, []string{
-				strconv.Itoa(row), "1234.56", "2026-09-10 12:00:00+00", payload,
-			})
+			wal := encodeInsert(relID, rowValues(row))
 			if row <= b.N {
 				insertBytes += len(wal)
 			}

@@ -492,7 +492,7 @@ func (s *Stream) AckLSN(_ context.Context, lsn string) error {
 func (s *Stream) streamMessages(startLSN LSN) error {
 	var (
 		relations = map[uint32]*RelationMessage{}
-		typeMap   = pgtype.NewMap()
+		typeMap   = newReplicationTypeMap()
 		// schemaCache maps relation ID to its serialized schema. It is keyed by relation ID
 		// and invalidated whenever a RelationMessage for that ID is received (which PostgreSQL
 		// sends before any DML when the table definition changes).

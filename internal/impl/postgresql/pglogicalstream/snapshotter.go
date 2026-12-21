@@ -11,7 +11,6 @@ package pglogicalstream
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -297,7 +296,7 @@ func prepareScannersAndGetters(columnTypes []*sql.ColumnType) ([]any, []func(any
 	scanArgs := make([]any, len(columnTypes))
 	valueGetters := make([]func(any) (any, error), len(columnTypes))
 
-	pgTypeMap := pgtype.NewMap()
+	pgTypeMap := newReplicationTypeMap()
 
 	for i, v := range columnTypes {
 		switch resolveTypeName(v.DatabaseTypeName()) {
@@ -386,12 +385,9 @@ func prepareScannersAndGetters(columnTypes []*sql.ColumnType) ([]any, []func(any
 				if payload == "" {
 					return payload, nil
 				}
-				var dst any
-				if err := json.Unmarshal([]byte(v.(*sql.NullString).String), &dst); err != nil {
-					return nil, err
-				}
-
-				return dst, nil
+				// Keep the text PostgreSQL sent, as the CDC path does. See
+				// keepJSONText for why the value is not decoded.
+				return jsonText([]byte(payload)), nil
 			}
 		case "INET":
 			scanArgs[i] = new(sql.NullString)
@@ -454,6 +450,22 @@ func prepareScannersAndGetters(columnTypes []*sql.ColumnType) ([]any, []func(any
 					return nil, err
 				}
 				return result, nil
+			}
+		case "_JSON", "_JSONB":
+			oid := uint32(pgtype.JSONArrayOID)
+			if resolveTypeName(v.DatabaseTypeName()) == "_JSONB" {
+				oid = pgtype.JSONBArrayOID
+			}
+			scanArgs[i] = new(sql.NullString)
+			valueGetters[i] = func(v any) (any, error) {
+				val := v.(*sql.NullString)
+				if !val.Valid {
+					return nil, nil
+				}
+				// Decode the array literal to the same []any of element
+				// text that the CDC path produces, rather than the literal.
+				dt, _ := pgTypeMap.TypeForOID(oid)
+				return dt.Codec.DecodeValue(pgTypeMap, oid, pgtype.TextFormatCode, []byte(val.String))
 			}
 		default: // NUMERIC and other unhandled types scan as string.
 			scanArgs[i] = new(sql.NullString)

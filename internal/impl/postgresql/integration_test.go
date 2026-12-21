@@ -716,6 +716,131 @@ pg_stream:
 	require.NoError(t, stream.StopWithin(30*time.Second))
 }
 
+// TestIntegrationPostgresJSONKeepsTheDigits checks that json and jsonb values
+// reach the message as PostgreSQL printed them, on the snapshot and on the
+// stream. Decoding into float64 used to change integers above 2^53 and drop
+// decimal digits, and a number beyond the float64 range failed the decode.
+func TestIntegrationPostgresJSONKeepsTheDigits(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
+	require.NoError(t, err)
+
+	db.MustExec(t, `CREATE TABLE json_digits (id int PRIMARY KEY, j jsonb, jt json, ja jsonb[]);`)
+	db.MustExec(t, `ALTER TABLE json_digits REPLICA IDENTITY FULL;`)
+	values := `'{"tweet_id": 1234567890123456789, "price": 19.990000000000000001, "b": 1, "aa": 2}',
+		'{"z": 1e400, "a": 1, "a": 2}',
+		ARRAY['{"n": 9007199254740993}'::jsonb, NULL]`
+	huge := `'{"x": 1e400}', NULL, NULL`
+	insert := func(id int, vals string) {
+		db.MustExec(t, fmt.Sprintf("INSERT INTO json_digits VALUES (%d, %s);", id, vals))
+	}
+	insert(1, values)
+	insert(2, huge)
+
+	exact := `{"id":%d,"j":{"b":1,"aa":2,"price":19.990000000000000001,"tweet_id":1234567890123456789},"ja":[{"n":9007199254740993},null],"jt":{"z":1e400,"a":1,"a":2}}`
+	beyond := `{"id":%d,"j":{"x":1` + strings.Repeat("0", 400) + `},"ja":null,"jt":null}`
+
+	template := fmt.Sprintf(`
+pg_stream:
+    dsn: %s
+    slot_name: test_slot_json_digits
+    stream_snapshot: true
+    schema: public
+    tables:
+       - json_digits
+`, databaseURL)
+
+	var (
+		mu      sync.Mutex
+		bodies  = map[string]string{}
+		errored = map[string]string{}
+		befores []any
+	)
+	builder := service.NewStreamBuilder()
+	require.NoError(t, builder.SetLoggerYAML(`level: OFF`))
+	require.NoError(t, builder.AddInputYAML(template))
+	require.NoError(t, builder.AddConsumerFunc(func(_ context.Context, m *service.Message) error {
+		b, err := m.AsBytes()
+		if err != nil {
+			return err
+		}
+		op, _ := m.MetaGet("operation")
+		mu.Lock()
+		defer mu.Unlock()
+		if op == "update" {
+			before, ok := m.MetaGetMut("before")
+			if !ok {
+				return errors.New("update without before metadata")
+			}
+			befores = append(befores, before)
+			return nil
+		}
+		if mErr := m.GetError(); mErr != nil {
+			errored[op] = mErr.Error()
+			return nil
+		}
+		var row struct {
+			ID int `json:"id"`
+		}
+		if err := json.Unmarshal(b, &row); err != nil {
+			return err
+		}
+		bodies[fmt.Sprintf("%s %d", op, row.ID)] = string(b)
+		return nil
+	}))
+	stream, err := builder.Build()
+	require.NoError(t, err)
+	license.InjectTestService(stream.Resources())
+	go func() {
+		if err := stream.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(bodies) == 2
+	}, 30*time.Second, 100*time.Millisecond, "the snapshot rows were never delivered")
+
+	// Streamed after the snapshot, so these rows go through the pgoutput decoder.
+	insert(3, values)
+	insert(4, huge)
+	db.MustExec(t, `UPDATE json_digits SET jt = '{}' WHERE id = 3;`)
+	// PostgreSQL accepts jsonb nested deeper than the 10000 levels Go's json
+	// package handles. Such a row is published with its error set, like any
+	// row that cannot be marshalled, and the rows after it still arrive.
+	db.MustExec(t, `INSERT INTO json_digits (id, j) VALUES (5, (repeat('[', 10001) || repeat(']', 10001))::jsonb);`)
+	insert(6, huge)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(bodies) == 5 && len(befores) == 1 && len(errored) == 1
+	}, 30*time.Second, 100*time.Millisecond, "the streamed rows were never delivered")
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, fmt.Sprintf(exact, 1), bodies["read 1"], "snapshot")
+	assert.Equal(t, fmt.Sprintf(beyond, 2), bodies["read 2"], "snapshot, beyond float64")
+	assert.Equal(t, fmt.Sprintf(exact, 3), bodies["insert 3"], "stream")
+	assert.Equal(t, fmt.Sprintf(beyond, 4), bodies["insert 4"], "stream, beyond float64")
+	assert.Equal(t, fmt.Sprintf(beyond, 6), bodies["insert 6"], "stream, after the deeply nested row")
+	assert.Contains(t, errored["insert"], "max depth")
+
+	// The before image stays structured for mappings, with exact numbers.
+	before, ok := befores[0].(map[string]any)
+	require.True(t, ok, "before metadata: %T", befores[0])
+	j, ok := before["j"].(map[string]any)
+	require.True(t, ok, "before.j: %T", before["j"])
+	assert.Equal(t, json.Number("1234567890123456789"), j["tweet_id"])
+	assert.Equal(t, json.Number("19.990000000000000001"), j["price"])
+	assert.Equal(t, []any{map[string]any{"n": json.Number("9007199254740993")}, nil}, before["ja"])
+
+	require.NoError(t, stream.StopWithin(30*time.Second))
+}
+
 // TestIntegrationPostgresSnapshotAckBarrier verifies that a crash during the
 // snapshot->stream handoff (after snapshot rows are emitted but before they are
 // acknowledged) does not lose data: because the replication slot is only
